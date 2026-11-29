@@ -106,18 +106,9 @@ jobs:
       PACK_BOOT: ${{ inputs.pack_boot }}
       ALLOW_KMI_MISMATCH: ${{ inputs.allow_kmi_mismatch }}
     steps:
-      # 必须先扩容再 checkout：该 action 会把 workspace 迁到扩容后的卷
-      - name: 扩容磁盘
-        uses: easimon/maximize-build-space@master
-        with:
-          root-reserve-mb: 6144
-          swap-size-mb: 2048
-          remove-dotnet: 'true'
-          remove-android: 'true'
-          remove-haskell: 'true'
-          remove-codeql: 'true'
-          remove-docker-images: 'true'
-
+      # 不再用 easimon/maximize-build-space：它会在根分区上建稀疏镜像借空间，
+      # build 卷与根分区物理争抢，apt 安装曾因此爆盘。
+      # runner 原生磁盘 146G（可用约 85G），make 模式全程 <20G，完全够用。
       - name: 检出仓库
         uses: actions/checkout@v4
 
@@ -141,11 +132,11 @@ jobs:
       - name: 环境预检
         run: |
           set -euo pipefail
-          # 扩容后根分区只留 6GB，源码和产物都在 workspace 卷上，必须检查 workspace
+          # 直接用 runner 原生磁盘（约 85G 可用），检查一下余量
           avail=$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2 {print int($4/1024)}')
           echo "workspace 可用空间: ${avail} MB"
           if [ "$avail" -lt 25000 ]; then
-            echo "::error::workspace 可用空间不足 25GB（当前 ${avail}MB），扩容可能失败，请换 ubuntu-latest-m"
+            echo "::error::workspace 可用空间不足 25GB（当前 ${avail}MB）"
             exit 1
           fi
 
