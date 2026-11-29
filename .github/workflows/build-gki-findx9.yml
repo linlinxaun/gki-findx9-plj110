@@ -57,6 +57,11 @@ on:
         description: '原厂 boot.img 直链（留空则用仓库内 boot/PLJ110/boot.img）'
         required: false
         default: ''
+      pack_ak3:
+        description: '是否打包 AnyKernel3 刷机 zip（ref: KernelSU discussion #952）'
+        required: true
+        default: true
+        type: boolean
       avb_mode:
         description: 'AVB 处理：none=保留原 footer；erase=移除 footer'
         required: true
@@ -96,6 +101,7 @@ jobs:
       ENABLE_SUSFS: ${{ inputs.enable_susfs }}
       OFFICIAL_SYMVERS_URL: ${{ inputs.official_symvers_url }}
       BOOT_IMG_URL: ${{ inputs.boot_img_url }}
+      PACK_AK3: ${{ inputs.pack_ak3 }}
       AVB_MODE: ${{ inputs.avb_mode }}
       PACK_BOOT: ${{ inputs.pack_boot }}
       ALLOW_KMI_MISMATCH: ${{ inputs.allow_kmi_mismatch }}
@@ -166,6 +172,10 @@ jobs:
       - name: 打包 boot.img
         if: inputs.pack_boot
         run: bash scripts/pack_boot.sh
+
+      - name: 打包 AnyKernel3
+        if: inputs.pack_ak3
+        run: bash scripts/pack_ak3.sh
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
