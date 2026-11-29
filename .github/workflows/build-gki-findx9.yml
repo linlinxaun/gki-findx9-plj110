@@ -45,9 +45,9 @@ on:
         default: true
         type: boolean
       official_symvers_url:
-        description: '官方 Module.symvers 直链（用于 CRC 对比，留空跳过）'
+        description: '官方 Module.symvers 直链（partner build 不公开，一般留空；用 A/B 双构建对比 SUSFS 影响）'
         required: false
-        default: 'https://ci.android.com/builds/submitted/14457512/kernel_aarch64/latest/raw/Module.symvers'
+        default: ''
       strict_crc:
         description: 'CRC 有任何差异就中止（严格模式，默认关闭只告警）'
         required: true
