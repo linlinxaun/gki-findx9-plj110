@@ -95,12 +95,13 @@ log "kernel repo remote: $KREMOTE ($KREMOTE_URL)"
 # 用 googlesource 的 JSON API 一次 HTTP 请求补全（毫秒级），再 --depth=1
 # 定点 fetch 单个 commit（秒级）。make 模式的 uname 由 CONFIG_LOCALVERSION
 # 硬写，不需要 git 历史，所以浅 fetch 完全够用。
+# 注意 gitiles 路径格式：/+/<sha>（加号后必须有斜杠）。
 # ---------------------------------------------------------------------------
 resolve_full_sha() {
   local short="$1" raw full
   [ "${#short}" -eq 40 ] && { echo "$short"; return 0; }
   raw="$(curl -fsSL --retry 3 --connect-timeout 20 \
-    "${KREMOTE_URL%/}/+${short}?format=JSON" 2>/dev/null)" || return 1
+    "${KREMOTE_URL%/}/+/${short}?format=JSON" 2>/dev/null)" || return 1
   full="$(printf '%s' "$raw" | grep -oE '"commit": *"[0-9a-f]{40}"' \
     | grep -oE '[0-9a-f]{40}' | head -1 || true)"
   [ -n "$full" ] && echo "$full"
@@ -116,14 +117,14 @@ if ! have_commit && [ -n "$RESOLVED_SHA" ]; then
   git fetch --depth=1 "$KREMOTE" "$RESOLVED_SHA" || warn "定点浅 fetch 失败"
 fi
 
-if ! have_commit; then
-  log "兜底 1：浅拉分支 android16-6.12 tip"
-  git fetch --depth=1 "$KREMOTE" android16-6.12 || true
+if ! have_commit && [ -n "$RESOLVED_SHA" ]; then
+  log "兜底 1：绕过 remote 配置，直接按 URL 定点 fetch"
+  git fetch --depth=1 "$KREMOTE_URL" "$RESOLVED_SHA" || warn "URL 定点 fetch 失败"
 fi
 
-if ! have_commit && [ -n "$RESOLVED_SHA" ]; then
-  log "兜底 2：按全 SHA 定点 fetch"
-  git fetch --depth=1 "$KREMOTE" "$RESOLVED_SHA" || true
+if ! have_commit; then
+  log "兜底 2：fetch 分支 android16-6.12 最近 800 个提交（覆盖数月历史）"
+  git fetch --depth=800 "$KREMOTE" android16-6.12 || warn "分支 800 深度 fetch 失败"
 fi
 
 if ! have_commit; then
@@ -156,8 +157,89 @@ if [ -n "$MISMATCH" ]; then
   fi
 fi
 
-CLANG_DIR="$SRC/prebuilts/clang/host/linux-x86/$CLANG_VER"
-[ -d "$CLANG_DIR/bin" ] || die "找不到预编译 clang: $CLANG_DIR（manifest 快照可能过新，请传 MANIFEST_COMMIT）"
+# ---------------------------------------------------------------------------
+# 4.2 clang 自动找回：kernel 钉旧 commit 而 manifest tip 已滚动到新 clang 时，
+#     prebuilts 里不会有 build.config.constants 要求的版本。按内核 commit 日期
+#     从 kernel/manifest 历史里找同期 manifest，取出它钉住的 prebuilts/clang
+#     revision，再用 gitiles archive 只下载所需 clang 目录（不动 repo 状态）。
+# ---------------------------------------------------------------------------
+CLANG_BASE="$SRC/prebuilts/clang/host/linux-x86"
+GS_BASE="$(printf '%s' "$KREMOTE_URL" | sed -E 's#^(https?://[^/]+)/.*#\1#')"
+GS_CLANG_URL="$GS_BASE/platform/prebuilts/clang/host/linux-x86"
+CLANG_REF=""
+
+gs_json() { curl -fsSL --retry 2 --connect-timeout 20 "$1" 2>/dev/null || true; }
+
+clang_in_tree() {  # $1 = revision 或分支；命中返回 0
+  gs_json "${GS_CLANG_URL%/}/+/$1/?format=JSON" | grep -q "\"name\": *\"clang-$CLANG_VER\""
+}
+
+find_clang_ref() {
+  local kdate c rev
+  kdate="$(git -C "$SRC/common" log -1 --format=%cI "${RESOLVED_SHA:-$KERNEL_COMMIT}" 2>/dev/null || true)"
+  if [ -n "$kdate" ] \
+    && git -C "$SRC/.repo/manifests" fetch --quiet --depth=1000 origin "$MANIFEST_BRANCH" 2>/dev/null; then
+    while read -r c; do
+      [ -n "$c" ] || continue
+      for f in $(git -C "$SRC/.repo/manifests" ls-tree -r --name-only "$c" 2>/dev/null | grep '\.xml$'); do
+        rev="$(git -C "$SRC/.repo/manifests" show "$c:$f" 2>/dev/null | python3 -c '
+import sys, xml.etree.ElementTree as ET
+try:
+    root = ET.fromstring(sys.stdin.read())
+except Exception:
+    raise SystemExit(0)
+for p in root.iter("project"):
+    if p.get("path") == "prebuilts/clang/host/linux-x86":
+        r = p.get("revision", "")
+        if r:
+            print(r)
+            break
+' 2>/dev/null | head -1)"
+        if [ -n "$rev" ] && clang_in_tree "$rev"; then
+          echo "$rev"
+          return 0
+        fi
+      done
+    done < <(git -C "$SRC/.repo/manifests" log --format=%H --before="$kdate" -8 FETCH_HEAD 2>/dev/null)
+  fi
+  for b in main-kernel-build-2024 main-kernel-build-2025 main-kernel-build-2026; do
+    if clang_in_tree "refs/heads/$b"; then
+      echo "refs/heads/$b"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [ ! -d "$CLANG_BASE/$CLANG_VER/bin" ]; then
+  warn "prebuilts 缺少 clang $CLANG_VER（manifest tip 已滚动），自动找回同期版本"
+  CLANG_REF="$(find_clang_ref || true)"
+  if [ -n "$CLANG_REF" ]; then
+    log "clang 来源 revision: $CLANG_REF，gitiles archive 下载 clang-$CLANG_VER"
+    mkdir -p "$CLANG_BASE"
+    if curl -fL --retry 2 --connect-timeout 30 --max-time 1800 \
+      "$GS_CLANG_URL/+archive/$CLANG_REF/clang-$CLANG_VER.tar.gz" -o "$SRC/clang.tgz" \
+      && mkdir -p "$CLANG_BASE/$CLANG_VER" \
+      && tar -xzf "$SRC/clang.tgz" -C "$CLANG_BASE/$CLANG_VER" \
+      && [ -d "$CLANG_BASE/$CLANG_VER/bin" ]; then
+      log "clang $CLANG_VER 已就位（archive 模式）"
+      rm -f "$SRC/clang.tgz"
+    else
+      rm -f "$SRC/clang.tgz"
+      warn "archive 下载失败，回退 git fetch 该 revision"
+      PREMOTE="$(git -C "$CLANG_BASE" remote | head -1 || true)"
+      [ -z "$PREMOTE" ] && PREMOTE="aosp"
+      ( cd "$CLANG_BASE" \
+        && git fetch --depth=1 "$PREMOTE" "$CLANG_REF" \
+        && git checkout -f "$CLANG_REF" ) || die "无法恢复 clang $CLANG_VER"
+    fi
+  else
+    die "找不到包含 clang $CLANG_VER 的 prebuilts revision（请手动传 MANIFEST_COMMIT=同期快照）"
+  fi
+fi
+
+CLANG_DIR="$CLANG_BASE/$CLANG_VER"
+[ -d "$CLANG_DIR/bin" ] || die "找不到预编译 clang: $CLANG_DIR（自动找回失败，请传 MANIFEST_COMMIT）"
 export PATH="$CLANG_DIR/bin:$PATH"
 log "clang: $(clang --version | head -1)"
 
@@ -382,6 +464,7 @@ kernel_commit=${HEAD_SHA}
 build_number=${BUILD_NUMBER}
 kmi_generation=${KMI_GEN}
 clang=${CLANG_VER}
+clang_source=${CLANG_REF:-manifest-tip}
 ksu_variant=${KSU_VARIANT}
 susfs=${ENABLE_SUSFS}
 expected_uname=${EXPECTED}
