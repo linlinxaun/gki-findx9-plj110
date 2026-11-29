@@ -86,20 +86,52 @@ cd "$SRC/common"
 # repo 为项目创建的 remote 名取自 manifest（kernel manifest 用 aosp），不是 origin
 KREMOTE="$(git remote | head -1 || true)"
 [ -z "$KREMOTE" ] && KREMOTE="aosp"
-log "kernel repo remote: $KREMOTE"
-if ! git cat-file -e "${KERNEL_COMMIT}^{commit}" 2>/dev/null; then
-  log "fetch $KERNEL_COMMIT from $KREMOTE"
-  if ! git fetch --depth=1 "$KREMOTE" "$KERNEL_COMMIT"; then
-    log "定点 fetch 失败（错误见上），尝试按时间浅拉 android16-6.12（2025-09 之后）"
-    git fetch --depth=1 --shallow-since=2025-09-01 "$KREMOTE" android16-6.12 || {
-      log "时间浅拉失败，最后手段 unshallow（全历史，可能 10+ 分钟）"
-      git fetch --unshallow "$KREMOTE"
-    }
-    git fetch "$KREMOTE" "$KERNEL_COMMIT" 2>/dev/null || true
-  fi
+KREMOTE_URL="$(git remote get-url "$KREMOTE" 2>/dev/null || echo "https://android.googlesource.com/kernel/common")"
+log "kernel repo remote: $KREMOTE ($KREMOTE_URL)"
+
+# ---------------------------------------------------------------------------
+# 短 SHA -> 全 SHA：git 协议只接受 40 位完整 SHA，12 位缩写会报
+# "couldn't find remote ref"；googlesource 也不支持 --shallow-since。
+# 用 googlesource 的 JSON API 一次 HTTP 请求补全（毫秒级），再 --depth=1
+# 定点 fetch 单个 commit（秒级）。make 模式的 uname 由 CONFIG_LOCALVERSION
+# 硬写，不需要 git 历史，所以浅 fetch 完全够用。
+# ---------------------------------------------------------------------------
+resolve_full_sha() {
+  local short="$1" raw full
+  [ "${#short}" -eq 40 ] && { echo "$short"; return 0; }
+  raw="$(curl -fsSL --retry 3 --connect-timeout 20 \
+    "${KREMOTE_URL%/}/+${short}?format=JSON" 2>/dev/null)" || return 1
+  full="$(printf '%s' "$raw" | grep -oE '"commit": *"[0-9a-f]{40}"' \
+    | grep -oE '[0-9a-f]{40}' | head -1 || true)"
+  [ -n "$full" ] && echo "$full"
+}
+
+have_commit() { git cat-file -e "${KERNEL_COMMIT}^{commit}" 2>/dev/null; }
+
+RESOLVED_SHA="$(resolve_full_sha "$KERNEL_COMMIT" || true)"
+log "commit 解析: ${KERNEL_COMMIT} -> ${RESOLVED_SHA:-<失败>}"
+
+if ! have_commit && [ -n "$RESOLVED_SHA" ]; then
+  log "定点浅 fetch（仅拉 1 个 commit，秒级）"
+  git fetch --depth=1 "$KREMOTE" "$RESOLVED_SHA" || warn "定点浅 fetch 失败"
 fi
-git cat-file -e "${KERNEL_COMMIT}^{commit}" 2>/dev/null \
-  || die "commit $KERNEL_COMMIT 不在本地历史中，请人工检查分支/commit 是否正确"
+
+if ! have_commit; then
+  log "兜底 1：浅拉分支 android16-6.12 tip"
+  git fetch --depth=1 "$KREMOTE" android16-6.12 || true
+fi
+
+if ! have_commit && [ -n "$RESOLVED_SHA" ]; then
+  log "兜底 2：按全 SHA 定点 fetch"
+  git fetch --depth=1 "$KREMOTE" "$RESOLVED_SHA" || true
+fi
+
+if ! have_commit; then
+  warn "定点 fetch 全部失败，最后手段 unshallow（全历史，可能 10+ 分钟）"
+  git fetch --unshallow "$KREMOTE" || die "unshallow 失败"
+fi
+
+have_commit || die "commit $KERNEL_COMMIT 不在本地历史中，请人工检查分支/commit 是否正确"
 git checkout -f "$KERNEL_COMMIT"
 HEAD_SHA="$(git rev-parse HEAD)"
 log "HEAD: $HEAD_SHA"
