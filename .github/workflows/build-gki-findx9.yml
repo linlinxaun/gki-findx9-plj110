@@ -1,0 +1,174 @@
+name: Build GKI (OPPO Find X9 / PLJ110)
+
+# 目标设备：OPPO Find X9 (PLJ110) / MT6993 / Android 16
+# 目标内核：6.12.23-android16-5-g82efd98459a2-ab14457512-4k
+# 关键约束（改之前先读 README.md）：
+#   1) KMI generation 必须是 5（上游已 bump 到 6，直接用新树会 ABI 不兼容）
+#   2) 必须 checkout 与设备 uname 中 g<sha> 完全相同的 commit
+#   3) 必须用 clang r536225（19.0.1），否则 kCFI 类型哈希不同，模块加载后 panic
+#   4) kleaf 必须 --config=release，不能用 --config=fast / 关 LTO
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_engine:
+        description: '编译引擎（kleaf=官方方式但慢且吃磁盘；make=快，适合先用 boot.img 验证）'
+        required: true
+        default: make
+        type: choice
+        options: [make, kleaf]
+      kernel_commit:
+        description: '内核 commit（必须等于设备 uname 里 g 后面的 12 位）'
+        required: true
+        default: '82efd98459a2'
+      build_number:
+        description: 'Google 构建号（设备 uname 里 -ab 后面的数字）'
+        required: true
+        default: '14457512'
+      kernel_suffix:
+        description: '自定义后缀（仅 make 模式生效，如 -test；留空则不加）'
+        required: false
+        default: ''
+      manifest_commit:
+        description: '可选：kernel/manifest 快照 commit（报 bazel/clang 找不到时填同期快照）'
+        required: false
+        default: ''
+      boot_img_url:
+        description: '原厂 boot.img 直链（留空则用仓库内 boot/PLJ110/boot.img）'
+        required: false
+        default: ''
+      avb_mode:
+        description: 'AVB 处理：none=保留原 footer；erase=移除 footer'
+        required: true
+        default: none
+        type: choice
+        options: [none, erase]
+      pack_boot:
+        description: '是否把 Image 打进 boot.img'
+        required: true
+        default: true
+        type: boolean
+      allow_kmi_mismatch:
+        description: '允许 KMI/clang 校验不通过也继续（危险，仅供调试）'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gki-plj110-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      ENGINE: ${{ inputs.build_engine }}
+      KERNEL_COMMIT: ${{ inputs.kernel_commit }}
+      BUILD_NUMBER: ${{ inputs.build_number }}
+      KERNEL_SUFFIX: ${{ inputs.kernel_suffix }}
+      MANIFEST_COMMIT: ${{ inputs.manifest_commit }}
+      BOOT_IMG_URL: ${{ inputs.boot_img_url }}
+      AVB_MODE: ${{ inputs.avb_mode }}
+      PACK_BOOT: ${{ inputs.pack_boot }}
+      ALLOW_KMI_MISMATCH: ${{ inputs.allow_kmi_mismatch }}
+    steps:
+      # 必须先扩容再 checkout：该 action 会把 workspace 迁到扩容后的卷
+      - name: 扩容磁盘
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 6144
+          swap-size-mb: 2048
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装依赖
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc g++ make m4 gperf libncurses-dev zlib1g-dev \
+            git curl ca-certificates python3 python3-pip zip unzip rsync bc \
+            libssl-dev libelf-dev flex bison lz4 liblz4-dev zstd libzstd-dev \
+            dwarves aria2 ccache binutils
+          python3 -m pip install --upgrade pip
+          python3 -m pip install avbtool || echo "avbtool 安装失败，AVB 步骤会跳过"
+          echo "--- 资源 ---"
+          df -h /
+          df -h "$GITHUB_WORKSPACE"
+          free -h
+          nproc
+
+      - name: 环境预检
+        run: |
+          set -euo pipefail
+          # 扩容后根分区只留 6GB，源码和产物都在 workspace 卷上，必须检查 workspace
+          avail=$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2 {print int($4/1024)}')
+          echo "workspace 可用空间: ${avail} MB"
+          if [ "$avail" -lt 25000 ]; then
+            echo "::error::workspace 可用空间不足 25GB（当前 ${avail}MB），扩容可能失败，请换 ubuntu-latest-m"
+            exit 1
+          fi
+
+      - name: 编译内核
+        run: bash scripts/build_gki.sh
+
+      - name: 准备 boot.img 模板
+        if: inputs.pack_boot
+        run: |
+          set -euxo pipefail
+          mkdir -p work
+          if [ -n "${BOOT_IMG_URL}" ]; then
+            aria2c -x8 -s8 --retry-wait=5 --max-tries=5 -o work/boot.img "$BOOT_IMG_URL"
+          else
+            test -f boot/PLJ110/boot.img || {
+              echo "::error::缺少 boot/PLJ110/boot.img，请上传原厂 boot.img 或填写 boot_img_url"
+              exit 1
+            }
+            cp boot/PLJ110/boot.img work/boot.img
+          fi
+          ls -l work/boot.img
+          sha256sum work/boot.img
+
+      - name: 打包 boot.img
+        if: inputs.pack_boot
+        run: bash scripts/pack_boot.sh
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: gki-plj110-${{ inputs.build_engine }}-ab${{ inputs.build_number }}
+          path: out/artifact/**
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 写入摘要
+        if: always()
+        run: |
+          {
+            echo "## GKI Find X9 构建结果"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 引擎 | \`${ENGINE}\` |"
+            echo "| 内核 commit | \`${KERNEL_COMMIT}\` |"
+            echo "| 期望 uname | \`6.12.23-android16-5-g${KERNEL_COMMIT}-ab${BUILD_NUMBER}-4k\` |"
+            echo "| AVB | \`${AVB_MODE}\` |"
+            echo ""
+            if [ -f out/artifact/build-info.txt ]; then
+              echo '```'
+              cat out/artifact/build-info.txt
+              echo '```'
+            else
+              echo "未产出 build-info.txt（编译可能失败，见上方日志）"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
