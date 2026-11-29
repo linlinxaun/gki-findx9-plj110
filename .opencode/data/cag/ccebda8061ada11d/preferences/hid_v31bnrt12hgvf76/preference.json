@@ -1,0 +1,38 @@
+[
+  {
+    "id": "3d11b668297d4441a7f3ce336371c5c2",
+    "userID": "hid_v31bnrt12hgvf76",
+    "domainID": "hid_v31bnrt12hgvf76",
+    "type": "Language preference",
+    "content": "Uses Chinese for interaction (e.g. 继续, 需要SUSFS, 更新README 写好看一点)",
+    "remark": "new",
+    "namespace": "DevMate",
+    "createTime": "2026-11-29T16:45:44.911Z",
+    "updateTime": "2026-11-29T16:45:44.911Z",
+    "isDeleted": false
+  },
+  {
+    "id": "025e08246fcb454baa2dd6e4d4039c2d",
+    "userID": "hid_v31bnrt12hgvf76",
+    "domainID": "hid_v31bnrt12hgvf76",
+    "type": "Programming language",
+    "content": "Working on Android kernel modification: patching boot.img (D:\\PLJ110_16.0.9.401_boot.img) with KernelSU and requires SUSFS support",
+    "remark": "new",
+    "namespace": "DevMate",
+    "createTime": "2026-11-29T16:45:44.924Z",
+    "updateTime": "2026-11-29T16:45:44.924Z",
+    "isDeleted": false
+  },
+  {
+    "id": "c62779809ea04808b2620a7a0c2f7352",
+    "userID": "hid_v31bnrt12hgvf76",
+    "domainID": "hid_v31bnrt12hgvf76",
+    "type": "Programming language",
+    "content": "Prefers final output packaged as AnyKernel3 (ak3) flashable zip, referencing https://github.com/tiann/KernelSU/discussions/952",
+    "remark": "new",
+    "namespace": "DevMate",
+    "createTime": "2026-11-29T16:45:44.933Z",
+    "updateTime": "2026-11-29T16:45:44.933Z",
+    "isDeleted": false
+  }
+]
