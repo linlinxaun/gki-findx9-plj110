@@ -89,12 +89,17 @@ KREMOTE="$(git remote | head -1 || true)"
 log "kernel repo remote: $KREMOTE"
 if ! git cat-file -e "${KERNEL_COMMIT}^{commit}" 2>/dev/null; then
   log "fetch $KERNEL_COMMIT from $KREMOTE"
-  git fetch --depth=1 "$KREMOTE" "$KERNEL_COMMIT" 2>/dev/null || {
-    log "定点 fetch 失败，尝试 unshallow（历史较大，需几分钟）"
-    git fetch --unshallow "$KREMOTE" 2>/dev/null || git fetch "$KREMOTE"
-    git fetch "$KREMOTE" "$KERNEL_COMMIT"
-  }
+  if ! git fetch --depth=1 "$KREMOTE" "$KERNEL_COMMIT"; then
+    log "定点 fetch 失败（错误见上），尝试按时间浅拉 android16-6.12（2025-09 之后）"
+    git fetch --depth=1 --shallow-since=2025-09-01 "$KREMOTE" android16-6.12 || {
+      log "时间浅拉失败，最后手段 unshallow（全历史，可能 10+ 分钟）"
+      git fetch --unshallow "$KREMOTE"
+    }
+    git fetch "$KREMOTE" "$KERNEL_COMMIT" 2>/dev/null || true
+  fi
 fi
+git cat-file -e "${KERNEL_COMMIT}^{commit}" 2>/dev/null \
+  || die "commit $KERNEL_COMMIT 不在本地历史中，请人工检查分支/commit 是否正确"
 git checkout -f "$KERNEL_COMMIT"
 HEAD_SHA="$(git rev-parse HEAD)"
 log "HEAD: $HEAD_SHA"
