@@ -33,6 +33,26 @@ on:
         description: '可选：kernel/manifest 快照 commit（报 bazel/clang 找不到时填同期快照）'
         required: false
         default: ''
+      ksu_variant:
+        description: 'KernelSU 变体（none=不集成）'
+        required: true
+        default: sukisu-ultra
+        type: choice
+        options: [sukisu-ultra, resukisu, ksu-next, ksu, none]
+      enable_susfs:
+        description: '是否打 SUSFS 补丁（需要配合 KSU 使用）'
+        required: true
+        default: true
+        type: boolean
+      official_symvers_url:
+        description: '官方 Module.symvers 直链（用于 CRC 对比，留空跳过）'
+        required: false
+        default: 'https://ci.android.com/builds/submitted/14457512/kernel_aarch64/latest/raw/Module.symvers'
+      strict_crc:
+        description: 'CRC 有任何差异就中止（严格模式，默认关闭只告警）'
+        required: true
+        default: false
+        type: boolean
       boot_img_url:
         description: '原厂 boot.img 直链（留空则用仓库内 boot/PLJ110/boot.img）'
         required: false
@@ -71,6 +91,10 @@ jobs:
       BUILD_NUMBER: ${{ inputs.build_number }}
       KERNEL_SUFFIX: ${{ inputs.kernel_suffix }}
       MANIFEST_COMMIT: ${{ inputs.manifest_commit }}
+      STRICT_CRC: ${{ inputs.strict_crc }}
+      KSU_VARIANT: ${{ inputs.ksu_variant }}
+      ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+      OFFICIAL_SYMVERS_URL: ${{ inputs.official_symvers_url }}
       BOOT_IMG_URL: ${{ inputs.boot_img_url }}
       AVB_MODE: ${{ inputs.avb_mode }}
       PACK_BOOT: ${{ inputs.pack_boot }}
