@@ -27,6 +27,10 @@ MANIFEST_COMMIT="${MANIFEST_COMMIT:-}"
 EXPECT_KMI_GEN="${EXPECT_KMI_GEN:-5}"
 EXPECT_CLANG="${EXPECT_CLANG:-r536225}"
 ALLOW_KMI_MISMATCH="${ALLOW_KMI_MISMATCH:-false}"
+KSU_VARIANT="${KSU_VARIANT:-sukisu-ultra}"
+ENABLE_SUSFS="${ENABLE_SUSFS:-true}"
+OFFICIAL_SYMVERS_URL="${OFFICIAL_SYMVERS_URL:-}"
+STRICT_CRC="${STRICT_CRC:-false}"
 
 log()  { printf '\n[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 warn() { echo "::warning::$*"; }
@@ -79,11 +83,16 @@ repo sync -c -j"$(nproc)" --no-tags --no-clone-bundle --force-sync
 # 3. 钉住内核 commit（必须与设备 uname 的 g<sha> 一致）
 # ---------------------------------------------------------------------------
 cd "$SRC/common"
+# repo 为项目创建的 remote 名取自 manifest（kernel manifest 用 aosp），不是 origin
+KREMOTE="$(git remote | head -1 || true)"
+[ -z "$KREMOTE" ] && KREMOTE="aosp"
+log "kernel repo remote: $KREMOTE"
 if ! git cat-file -e "${KERNEL_COMMIT}^{commit}" 2>/dev/null; then
-  log "fetch $KERNEL_COMMIT"
-  git fetch --depth=1 origin "$KERNEL_COMMIT" 2>/dev/null || {
-    git fetch --unshallow origin 2>/dev/null || git fetch origin
-    git fetch origin "$KERNEL_COMMIT"
+  log "fetch $KERNEL_COMMIT from $KREMOTE"
+  git fetch --depth=1 "$KREMOTE" "$KERNEL_COMMIT" 2>/dev/null || {
+    log "定点 fetch 失败，尝试 unshallow（历史较大，需几分钟）"
+    git fetch --unshallow "$KREMOTE" 2>/dev/null || git fetch "$KREMOTE"
+    git fetch "$KREMOTE" "$KERNEL_COMMIT"
   }
 fi
 git checkout -f "$KERNEL_COMMIT"
@@ -114,6 +123,122 @@ CLANG_DIR="$SRC/prebuilts/clang/host/linux-x86/$CLANG_VER"
 [ -d "$CLANG_DIR/bin" ] || die "找不到预编译 clang: $CLANG_DIR（manifest 快照可能过新，请传 MANIFEST_COMMIT）"
 export PATH="$CLANG_DIR/bin:$PATH"
 log "clang: $(clang --version | head -1)"
+
+# ---------------------------------------------------------------------------
+# 4.5 KernelSU / SUSFS 集成（编译前打补丁）
+# ---------------------------------------------------------------------------
+setup_ksu_susfs() {
+  if [ "$KSU_VARIANT" = "none" ] && [ "$ENABLE_SUSFS" != "true" ]; then
+    log "未启用 KernelSU / SUSFS，跳过补丁"
+    return
+  fi
+
+  if [ "$KSU_VARIANT" != "none" ]; then
+    case "$KSU_VARIANT" in
+      sukisu-ultra) KSU_HOST="SukiSU-Ultra/SukiSU-Ultra"; KSU_BRANCH="kernel-next" ;;
+      resukisu)     KSU_HOST="ReSukiSU/ReSukiSU";         KSU_BRANCH="main" ;;
+      ksu-next)     KSU_HOST="rifsxd/KernelSU-Next";      KSU_BRANCH="next" ;;
+      ksu)          KSU_HOST="tiann/KernelSU";            KSU_BRANCH="main" ;;
+      *) die "未知 KSU_VARIANT=$KSU_VARIANT" ;;
+    esac
+    log "集成 KernelSU: $KSU_HOST @ $KSU_BRANCH"
+    curl -fLSs "https://raw.githubusercontent.com/$KSU_HOST/$KSU_BRANCH/kernel/setup.sh" \
+      | bash -s "$KSU_BRANCH" || die "KernelSU setup.sh 执行失败"
+    [ -d "$SRC/common/KernelSU" ] || die "KernelSU 目录未生成，检查 setup.sh"
+  fi
+
+  if [ "$ENABLE_SUSFS" = "true" ]; then
+    log "拉取 susfs4ksu 补丁（分支 gki-android16-6.12）"
+    rm -rf "$SRC/susfs4ksu"
+    git clone --depth=1 https://gitlab.com/susfs4ksu/susfs4ksu -b gki-android16-6.12 "$SRC/susfs4ksu" \
+      || die "susfs4ksu 克隆失败"
+    cp -f "$SRC/susfs4ksu/kernel_patches/fs/"*      "$SRC/common/fs/"      || true
+    cp -f "$SRC/susfs4ksu/kernel_patches/include/"* "$SRC/common/include/" || true
+    gki_patch="$SRC/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android16-6.12.patch"
+    [ -f "$gki_patch" ] || die "缺少 susfs GKI 补丁: $gki_patch"
+    ( cd "$SRC/common" && patch -p1 --forward < "$gki_patch" ) \
+      || die "susfs GKI 补丁应用失败，请看上方 hunk 输出"
+    if [ "$KSU_VARIANT" != "none" ] && [ -d "$SRC/common/KernelSU" ]; then
+      ksu_patch="$(find "$SRC/susfs4ksu/kernel_patches" -maxdepth 1 -name '60_add_susfs_in_ksu-*.patch' | sort | tail -1)"
+      if [ -n "$ksu_patch" ]; then
+        log "应用 KSU 侧 susfs 补丁: $(basename "$ksu_patch")"
+        ( cd "$SRC/common/KernelSU" && patch -p1 --forward < "$ksu_patch" ) \
+          || warn "KSU 侧 susfs 补丁有 hunk 失败，检查日志"
+      else
+        warn "未找到 60_add_susfs_in_ksu-*.patch，CONFIG_KSU_SUSFS_* 将无效"
+      fi
+    fi
+    log "追加 SUSFS/KSU 配置到 gki_defconfig"
+    cat >> "$SRC/common/arch/arm64/configs/gki_defconfig" <<'EOF'
+CONFIG_KSU=y
+CONFIG_KSU_SUSFS=y
+CONFIG_KSU_SUSFS_SUS_MOUNT=y
+CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
+CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
+CONFIG_KSU_SUSFS_SUS_PATH=y
+CONFIG_KSU_SUSFS_SUS_KSTAT=y
+CONFIG_KSU_SUSFS_TRY_UMOUNT=y
+CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y
+CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+CONFIG_KSU_SUSFS_ENABLE_LOG=y
+CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+CONFIG_KSU_SUSFS_SUS_MAP=y
+CONFIG_TMPFS_XATTR=y
+CONFIG_TMPFS_POSIX_ACL=y
+EOF
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 4.6 与官方 GKI 的符号 CRC 对比（评估 SUSFS 破坏 KMI 的程度）
+# ---------------------------------------------------------------------------
+check_crc() {
+  if [ -z "$OFFICIAL_SYMVERS_URL" ]; then
+    log "未提供官方 Module.symvers URL，跳过 CRC 对比"
+    return
+  fi
+  [ -f "$ART/Module.symvers" ] || { warn "本地无 Module.symvers，跳过 CRC 对比"; return; }
+  log "下载官方 Module.symvers: $OFFICIAL_SYMVERS_URL"
+  curl -fL --retry 3 --connect-timeout 20 -o "$SRC/official.symvers" "$OFFICIAL_SYMVERS_URL" \
+    || { warn "官方 symvers 下载失败，跳过 CRC 对比"; return; }
+  log "对比符号 CRC（官方 vs 本地）"
+  python3 - "$SRC/official.symvers" "$ART/Module.symvers" "$SRC/crc-report.txt" <<'PYEOF' || true
+import sys
+
+def load(path):
+    d = {}
+    with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+        for line in f:
+            p = line.split()
+            if len(p) >= 2 and p[1] not in d:
+                d[p[1]] = p[0]
+    return d
+
+official = load(sys.argv[1])
+local = load(sys.argv[2])
+common = set(official) & set(local)
+diff = sorted(s for s in common if official[s] != local[s])
+pct = (len(diff) * 100.0 / len(common)) if common else 0.0
+with open(sys.argv[3], 'w') as f:
+    f.write('common_symbols=%d\n' % len(common))
+    f.write('changed_crc=%d\n' % len(diff))
+    f.write('changed_pct=%.2f%%\n' % pct)
+    f.write('\n'.join(diff[:300]))
+    f.write('\n')
+print('common=%d changed=%d (%.2f%%)' % (len(common), len(diff), pct))
+if diff and pct > 5:
+    print('::warning::符号 CRC 差异率 %.2f%%，原厂 vendor 模块大概率无法加载（有 bootloop 风险）' % pct)
+PYEOF
+  if [ -f "$SRC/crc-report.txt" ]; then
+    cp -f "$SRC/crc-report.txt" "$ART/crc-report.txt"
+    if [ "$STRICT_CRC" = "true" ]; then
+      changed="$(grep -E '^changed_crc=' "$SRC/crc-report.txt" | cut -d= -f2 | tr -d ' ')"
+      [ -n "$changed" ] && [ "$changed" != "0" ] && die "STRICT_CRC=true 且存在 $changed 个 CRC 差异，中止"
+    fi
+  fi
+}
 
 # ---------------------------------------------------------------------------
 # 5. 编译
@@ -173,6 +298,9 @@ build_make() {
   [ -f "$out/Module.symvers" ] && cp "$out/Module.symvers" "$DIST/Module.symvers" || true
 }
 
+# 5.1 打 KSU/SUSFS 补丁（必须在编译前）
+setup_ksu_susfs
+
 case "$ENGINE" in
   kleaf) build_kleaf ;;
   make)  build_make ;;
@@ -208,12 +336,17 @@ fi
 IMG_SHA="$(sha256sum "$ART/Image" | awk '{print $1}')"
 IMG_SIZE="$(stat -c%s "$ART/Image")"
 
+# 6.1 CRC 对比（评估 SUSFS/KSU 对 KMI 的影响）
+check_crc
+
 cat > "$ART/build-info.txt" <<EOF
 engine=${ENGINE}
 kernel_commit=${HEAD_SHA}
 build_number=${BUILD_NUMBER}
 kmi_generation=${KMI_GEN}
 clang=${CLANG_VER}
+ksu_variant=${KSU_VARIANT}
+susfs=${ENABLE_SUSFS}
 expected_uname=${EXPECTED}
 detected_uname=${DETECTED}
 image_sha256=${IMG_SHA}
